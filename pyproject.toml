@@ -1,0 +1,17 @@
+[project]
+name = "skill-discovery"
+version = "0.1.0"
+description = "Add your description here"
+requires-python = ">=3.10"
+dependencies = [
+    "datasets>=4.6.1",
+    "hdbscan>=0.8.41",
+    "matplotlib>=3.10.8",
+    "numpy>=2.2.6",
+    "scikit-learn>=1.7.2",
+    "scipy>=1.15.3",
+    "torch>=2.10.0",
+    "transformers>=5.3.0",
+    "umap-learn>=0.5.11",
+    "zstandard>=0.25.0",
+]

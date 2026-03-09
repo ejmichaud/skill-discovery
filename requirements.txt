@@ -1,0 +1,9 @@
+torch
+transformers
+datasets
+scikit-learn
+hdbscan
+umap-learn
+numpy
+scipy
+matplotlib
