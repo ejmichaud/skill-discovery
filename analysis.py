@@ -2,6 +2,7 @@
 
 import numpy as np
 import matplotlib.pyplot as plt
+import matplotlib.colors as mcolors
 from pathlib import Path
 from collections import Counter
 from scipy.optimize import curve_fit
@@ -122,15 +123,49 @@ def plot_rank_frequency(frequencies, alpha, C, r_squared, output_path):
     plt.close(fig)
 
 
+def similarity_color_norm():
+    """Nonlinear color normalization that expands the 0.5-0.6 angular-similarity band."""
+    x = np.array([0.0, 0.35, 0.5, 0.6, 0.75, 1.0], dtype=np.float64)
+    y = np.array([0.0, 0.15, 0.42, 0.68, 0.86, 1.0], dtype=np.float64)
+
+    def forward(values):
+        values = np.asarray(values, dtype=np.float64)
+        return np.interp(values, x, y)
+
+    def inverse(values):
+        values = np.asarray(values, dtype=np.float64)
+        return np.interp(values, y, x)
+
+    return mcolors.FuncNorm((forward, inverse), vmin=0.0, vmax=1.0)
+
+
+def sort_order_and_boundaries(labels):
+    """Return cluster-sorted order and boundary indices for plotting block structure."""
+    order = np.argsort(labels, kind="stable")
+    sorted_labels = labels[order]
+    boundary_positions = np.where(np.diff(sorted_labels) != 0)[0] + 1
+    return order, boundary_positions
+
+
 def plot_similarity_heatmap(sim_matrix, labels, output_path):
     """Plot similarity matrix sorted by cluster assignment."""
-    # Sort by cluster label
-    order = np.argsort(labels)
+    order, boundary_positions = sort_order_and_boundaries(labels)
     sorted_sim = sim_matrix[np.ix_(order, order)]
 
     fig, ax = plt.subplots(figsize=(10, 10))
-    im = ax.imshow(sorted_sim, cmap="RdBu_r", vmin=0, vmax=1, aspect="equal")
+    im = ax.imshow(
+        sorted_sim,
+        cmap="magma",
+        norm=similarity_color_norm(),
+        aspect="equal",
+        interpolation="nearest",
+    )
     ax.set_title("Similarity Matrix (sorted by cluster)")
+    ax.set_xticks([])
+    ax.set_yticks([])
+    for boundary in boundary_positions:
+        ax.axhline(boundary - 0.5, color="white", linewidth=0.35, alpha=0.5)
+        ax.axvline(boundary - 0.5, color="white", linewidth=0.35, alpha=0.5)
     fig.colorbar(im, ax=ax, shrink=0.8)
     fig.savefig(output_path, dpi=150, bbox_inches="tight")
     plt.close(fig)
@@ -173,6 +208,24 @@ def run_analysis(cfg: Config, result: ClusterResult, sim_matrix,
 
     plot_similarity_heatmap(sim_matrix, result.labels, output_dir / "similarity_heatmap.png")
     print(f"Saved similarity heatmap")
+
+    if result.method == "spectral_sweep":
+        sweep_dir = output_dir / "spectral_sweep"
+        heatmap_dir = sweep_dir / "heatmaps"
+        labels_dir = sweep_dir / "labels"
+        heatmap_dir.mkdir(parents=True, exist_ok=True)
+        labels_dir.mkdir(parents=True, exist_ok=True)
+
+        for k in result.metadata["k_values"]:
+            k_int = int(k)
+            labels = result.metadata["all_labels"][k_int]
+            np.save(labels_dir / f"cluster_labels_k{k_int}.npy", labels)
+            plot_similarity_heatmap(
+                sim_matrix,
+                labels,
+                heatmap_dir / f"similarity_heatmap_k{k_int}.png",
+            )
+        print(f"Saved spectral-sweep heatmaps and labels")
 
     # Tensor norm analysis
     if tensor_norms is not None and param_names is not None:

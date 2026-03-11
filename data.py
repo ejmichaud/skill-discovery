@@ -1,167 +1,165 @@
-"""Data preparation: load, tokenize, compute losses, filter tokens."""
+"""Data preparation: stream documents, score tokens, and stop once enough valid tokens are found."""
 
-import torch
 import numpy as np
-from pathlib import Path
+import torch
 from datasets import load_dataset
-from transformers import AutoTokenizer, AutoModelForCausalLM
+from tqdm.auto import tqdm
+from transformers import AutoModelForCausalLM, AutoTokenizer
+
 from config import Config
 
 
-def tokenize_dataset(cfg: Config, tokenizer):
-    """Load and tokenize the dataset. Returns list of token ID tensors."""
-    ds = load_dataset(cfg.dataset, split=cfg.dataset_split, streaming=True)
-
-    sequences = []
-    total_tokens = 0
-    for example in ds:
-        text = example["text"]
-        tokens = tokenizer(
-            text,
-            return_tensors="pt",
-            max_length=cfg.max_seq_len,
-            truncation=True,
-        )
-        input_ids = tokens["input_ids"].squeeze(0)
-        if input_ids.shape[0] < 2:
-            continue
-        sequences.append(input_ids)
-        total_tokens += input_ids.shape[0] - 1  # prediction positions
-        if total_tokens >= cfg.max_tokens * 10:  # overshoot to have enough after filtering
-            break
-
-    return sequences
-
-
-def compute_losses(cfg: Config, model, sequences, device):
-    """Compute per-token cross-entropy losses for all sequences.
-
-    Returns:
-        all_losses: np.array of per-token losses (float32)
-        token_map: list of (seq_idx, token_pos) for each loss entry
-    """
-    model.eval()
-    all_losses = []
-    all_seq_idxs = []
-    all_token_positions = []
-
+def compute_sequence_losses(model, input_ids, device):
+    """Compute next-token cross-entropy losses for one tokenized sequence."""
     with torch.no_grad():
-        for seq_idx, input_ids in enumerate(sequences):
-            input_ids = input_ids.unsqueeze(0).to(device)
-            outputs = model(input_ids)
-            logits = outputs.logits  # (1, seq_len, vocab_size)
+        input_ids = input_ids.unsqueeze(0).to(device)
+        outputs = model(input_ids)
+        logits = outputs.logits
 
-            shift_logits = logits[:, :-1, :].squeeze(0)  # (seq_len-1, vocab)
-            shift_labels = input_ids[:, 1:].squeeze(0)    # (seq_len-1,)
-            losses = torch.nn.functional.cross_entropy(
-                shift_logits, shift_labels, reduction="none"
-            )
-
-            n = losses.shape[0]
-            all_losses.append(losses.float().cpu().numpy())
-            all_seq_idxs.append(np.full(n, seq_idx, dtype=np.int32))
-            all_token_positions.append(np.arange(1, n + 1, dtype=np.int32))
-
-    all_losses = np.concatenate(all_losses).astype(np.float32)
-    token_map = np.stack([np.concatenate(all_seq_idxs),
-                          np.concatenate(all_token_positions)], axis=1)  # (N, 2)
-
-    return all_losses, token_map
+        shift_logits = logits[:, :-1, :].squeeze(0)
+        shift_labels = input_ids[:, 1:].squeeze(0)
+        losses = torch.nn.functional.cross_entropy(
+            shift_logits,
+            shift_labels,
+            reduction="none",
+        )
+    return losses.float().cpu().numpy()
 
 
-def detect_induction_tokens(sequences):
-    """Detect tokens predictable via trigram repetition (induction heads).
+def detect_induction_positions(input_ids):
+    """Return token positions within one sequence that are predictable by trigram repetition."""
+    ids = input_ids.tolist()
+    induction_positions = set()
+    if len(ids) < 4:
+        return induction_positions
 
-    A token at position t is flagged if the trigram (t-2, t-1, t) appeared
-    earlier in the same sequence.
-
-    Returns:
-        induction_set: set of (seq_idx, token_pos) that are induction-predictable
-    """
-    induction_set = set()
-
-    for seq_idx, input_ids in enumerate(sequences):
-        ids = input_ids.tolist()
-        if len(ids) < 4:
-            continue
-
-        # Track all trigrams seen so far
-        seen_trigrams = set()
-        for t in range(2, len(ids)):
-            trigram = (ids[t - 2], ids[t - 1], ids[t])
-            if trigram in seen_trigrams:
-                induction_set.add((seq_idx, t))
-            seen_trigrams.add(trigram)
-
-    return induction_set
+    seen_trigrams = set()
+    for pos in range(2, len(ids)):
+        trigram = (ids[pos - 2], ids[pos - 1], ids[pos])
+        if trigram in seen_trigrams:
+            induction_positions.add(pos)
+        seen_trigrams.add(trigram)
+    return induction_positions
 
 
-def filter_tokens(cfg: Config, all_losses, token_map, sequences):
-    """Filter to tokens that are low-loss and not induction-predictable.
-
-    Returns:
-        filtered_indices: np.array of indices into all_losses/token_map
-    """
-    # Low-loss filter: keep tokens the model predicts confidently
-    low_loss_mask = all_losses < cfg.loss_threshold
-
-    # Induction filter
+def select_valid_token_positions(cfg: Config, input_ids, losses):
+    """Return token positions that satisfy the filters, thinned by token_skip within a document."""
+    low_loss_positions = np.where(losses < cfg.loss_threshold)[0] + 1
     if cfg.filter_induction:
-        induction_set = detect_induction_tokens(sequences)
-        induction_mask = np.array([
-            (token_map[i, 0], token_map[i, 1]) not in induction_set
-            for i in range(len(token_map))
-        ])
+        induction_positions = detect_induction_positions(input_ids)
+        low_loss_positions = np.array(
+            [pos for pos in low_loss_positions if int(pos) not in induction_positions],
+            dtype=np.int32,
+        )
     else:
-        induction_mask = np.ones(len(token_map), dtype=bool)
+        low_loss_positions = low_loss_positions.astype(np.int32, copy=False)
 
-    # Combine: low-loss AND not induction
-    mask = low_loss_mask & induction_mask
-    filtered_indices = np.where(mask)[0]
+    if cfg.token_skip > 1:
+        low_loss_positions = low_loss_positions[::cfg.token_skip]
 
-    # Subsample if we have more than max_tokens
-    if len(filtered_indices) > cfg.max_tokens:
-        rng = np.random.default_rng(42)
-        filtered_indices = rng.choice(filtered_indices, cfg.max_tokens, replace=False)
-        filtered_indices.sort()
-
-    return filtered_indices
+    return low_loss_positions
 
 
 def prepare_data(cfg: Config, device="cuda"):
-    """Full data preparation pipeline.
+    """Stream documents until exactly cfg.max_tokens valid token positions have been selected."""
+    if cfg.token_skip < 1:
+        raise ValueError(f"token_skip must be >= 1, got {cfg.token_skip}")
 
-    Returns:
-        sequences: list of token ID tensors
-        filtered_indices: indices into the flat token list
-        token_map: (seq_idx, token_pos) for each flat token
-        all_losses: per-token losses
-        tokenizer: the tokenizer
-        model: the model
-    """
     dtype = getattr(torch, cfg.dtype)
 
     print(f"Loading model: {cfg.model_name} ({cfg.dtype})")
-    tokenizer = AutoTokenizer.from_pretrained(cfg.model_name)
+    tokenizer = AutoTokenizer.from_pretrained(
+        cfg.model_name,
+        revision=cfg.model_revision,
+    )
     model = AutoModelForCausalLM.from_pretrained(
-        cfg.model_name, dtype=dtype
+        cfg.model_name,
+        revision=cfg.model_revision,
+        dtype=dtype,
     ).to(device)
+    model.eval()
 
-    print("Tokenizing dataset...")
-    sequences = tokenize_dataset(cfg, tokenizer)
-    print(f"  {len(sequences)} sequences")
+    ds = load_dataset(cfg.dataset, split=cfg.dataset_split, streaming=True)
 
-    print("Computing per-token losses...")
-    all_losses, token_map = compute_losses(cfg, model, sequences, device)
-    print(f"  {len(all_losses)} total prediction tokens")
+    print("Streaming dataset and selecting tokens...")
+    sequences = []
+    all_losses = []
+    token_map = []
+    filtered_indices = []
+    total_prediction_tokens = 0
+    total_documents = 0
 
-    print("Filtering tokens...")
-    filtered_indices = filter_tokens(cfg, all_losses, token_map, sequences)
-    print(f"  {len(filtered_indices)} tokens after filtering")
-    print(f"  (low-loss < {cfg.loss_threshold} nats, induction filtered: {cfg.filter_induction})")
+    pbar = tqdm(total=cfg.max_tokens, desc="Selected tokens")
+    try:
+        for example in ds:
+            if len(filtered_indices) >= cfg.max_tokens:
+                break
 
-    # Free the single-GPU model — similarity.py loads its own replicas
+            text = example["text"]
+            tokens = tokenizer(
+                text,
+                return_tensors="pt",
+                max_length=cfg.max_seq_len,
+                truncation=True,
+            )
+            input_ids = tokens["input_ids"].squeeze(0)
+            if input_ids.shape[0] < 2:
+                continue
+
+            seq_idx = len(sequences)
+            sequences.append(input_ids)
+            total_documents += 1
+
+            losses = compute_sequence_losses(model, input_ids, device)
+            positions = select_valid_token_positions(cfg, input_ids, losses)
+
+            seq_len_minus_one = losses.shape[0]
+            base_idx = total_prediction_tokens
+            total_prediction_tokens += seq_len_minus_one
+
+            all_losses.append(losses.astype(np.float32, copy=False))
+            token_map.append(
+                np.stack(
+                    [
+                        np.full(seq_len_minus_one, seq_idx, dtype=np.int32),
+                        np.arange(1, seq_len_minus_one + 1, dtype=np.int32),
+                    ],
+                    axis=1,
+                )
+            )
+
+            if positions.size == 0:
+                continue
+
+            seq_filtered = (positions - 1 + base_idx).astype(np.int64)
+            remaining = cfg.max_tokens - len(filtered_indices)
+            if seq_filtered.shape[0] > remaining:
+                seq_filtered = seq_filtered[:remaining]
+            filtered_indices.extend(seq_filtered.tolist())
+            pbar.update(len(seq_filtered))
+    finally:
+        pbar.close()
+
+    # Free the single-GPU model — similarity.py loads its own replicas.
     del model
     torch.cuda.empty_cache()
+
+    if len(filtered_indices) < cfg.max_tokens:
+        raise RuntimeError(
+            f"Only found {len(filtered_indices)} valid tokens after scanning {total_documents} "
+            f"documents; requested {cfg.max_tokens}. Relax the filters or lower max_tokens."
+        )
+
+    all_losses = np.concatenate(all_losses).astype(np.float32)
+    token_map = np.concatenate(token_map, axis=0)
+    filtered_indices = np.asarray(filtered_indices, dtype=np.int64)
+
+    print(f"  {total_documents} sequences")
+    print(f"  {len(all_losses)} total prediction tokens")
+    print(f"  {len(filtered_indices)} tokens after filtering")
+    print(
+        f"  (low-loss < {cfg.loss_threshold} nats, induction filtered: {cfg.filter_induction}, "
+        f"token skip: {cfg.token_skip})"
+    )
 
     return sequences, filtered_indices, token_map, all_losses, tokenizer
